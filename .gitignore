@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+env/
+
+# Data (large files — don't commit)
+data/raw/
+data/processed/
+data/quality/
+data/lake/
+
+# ML models (large binaries)
+ml/models/*.pkl
+ml/models/*.joblib
+
+# Logs
+*.log
+airflow_logs/
+
+# Docker volumes
+postgres_data/
+minio_data/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment
+.env
+.env.local
+*.env
+
+# Test artifacts
+.pytest_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Spark
+derby.log
+metastore_db/
+spark-warehouse/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb

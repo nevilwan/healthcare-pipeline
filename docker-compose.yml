@@ -1,0 +1,326 @@
+version: '3.8'
+
+# ============================================================
+# Healthcare Data Pipeline - Docker Compose
+# Optimized for low-spec machines (8GB RAM)
+# ============================================================
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.8.1-python3.11
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: 'ZmDfcTF7_60GrrY167zsiPd67pEvs0aGOv2oasOM1Pg='
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth'
+    AIRFLOW__WEBSERVER__SECRET_KEY: 'healthcare_pipeline_secret'
+    AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: 1
+    # Reduce memory footprint
+    AIRFLOW__CORE__PARALLELISM: 4
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: 4
+    PYTHONPATH: /opt/airflow/dags:/opt/airflow/plugins
+  volumes:
+    - ./airflow_dags:/opt/airflow/dags
+    - ./spark_jobs:/opt/airflow/spark_jobs
+    - ./ml:/opt/airflow/ml
+    - ./data:/opt/airflow/data
+    - airflow_logs:/opt/airflow/logs
+  depends_on:
+    postgres:
+      condition: service_healthy
+  networks:
+    - healthcare_net
+
+services:
+  # ──────────────────────────────────────────────
+  # INFRASTRUCTURE
+  # ──────────────────────────────────────────────
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: healthcare_postgres
+    environment:
+      POSTGRES_USER: healthcare
+      POSTGRES_PASSWORD: healthcare123
+      POSTGRES_DB: healthcare_db
+      POSTGRES_MULTIPLE_DATABASES: airflow,healthcare_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U healthcare"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # Memory limit
+    mem_limit: 512m
+    networks:
+      - healthcare_net
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: healthcare_zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_HEAP_OPTS: "-Xmx256m -Xms128m"
+    ports:
+      - "2181:2181"
+    mem_limit: 384m
+    networks:
+      - healthcare_net
+    healthcheck:
+      test: echo stat | nc localhost 2181
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: healthcare_kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+      - "9101:9101"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+      KAFKA_JMX_PORT: 9101
+      KAFKA_JMX_HOSTNAME: localhost
+    mem_limit: 768m
+    networks:
+      - healthcare_net
+    healthcheck:
+      test: kafka-topics --bootstrap-server localhost:9092 --list
+      interval: 20s
+      timeout: 10s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    container_name: healthcare_minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin123
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - healthcare_net
+
+  # ──────────────────────────────────────────────
+  # SPARK (Lightweight single-node)
+  # ──────────────────────────────────────────────
+
+  spark-master:
+    image: bitnami/spark:3.5.0
+    container_name: healthcare_spark_master
+    environment:
+      - SPARK_MODE=master
+      - SPARK_MASTER_OPTS=-Dspark.deploy.defaultCores=2
+      - SPARK_DAEMON_MEMORY=512m
+    ports:
+      - "8080:8080"
+      - "7077:7077"
+    mem_limit: 1g
+    networks:
+      - healthcare_net
+
+  spark-worker:
+    image: bitnami/spark:3.5.0
+    container_name: healthcare_spark_worker
+    environment:
+      - SPARK_MODE=worker
+      - SPARK_MASTER_URL=spark://spark-master:7077
+      - SPARK_WORKER_MEMORY=1G
+      - SPARK_WORKER_CORES=2
+      - SPARK_DAEMON_MEMORY=256m
+    depends_on:
+      - spark-master
+    mem_limit: 1536m
+    networks:
+      - healthcare_net
+
+  # ──────────────────────────────────────────────
+  # AIRFLOW
+  # ──────────────────────────────────────────────
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: healthcare_airflow_webserver
+    command: webserver
+    ports:
+      - "8081:8080"
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: healthcare_airflow_scheduler
+    command: scheduler
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: healthcare_airflow_init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db init
+        airflow users create \
+          --username admin \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@healthcare.com \
+          --password admin123
+        echo "Airflow initialized!"
+    restart: "no"
+
+  # ──────────────────────────────────────────────
+  # APPLICATION LAYER
+  # ──────────────────────────────────────────────
+
+  kafka-producer:
+    build:
+      context: ./kafka_producer
+      dockerfile: Dockerfile
+    container_name: healthcare_kafka_producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC: patient_vitals
+      PRODUCE_INTERVAL: 2   # seconds between messages
+    mem_limit: 256m
+    networks:
+      - healthcare_net
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: healthcare_api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://healthcare:healthcare123@postgres:5432/healthcare_db
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      SECRET_KEY: healthcare_jwt_secret_key_2024
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin123
+      ENVIRONMENT: development
+    ports:
+      - "8000:8000"
+    mem_limit: 512m
+    volumes:
+      - ./ml:/app/ml
+      - ./data:/app/data
+    networks:
+      - healthcare_net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: healthcare_dashboard
+    depends_on:
+      - api
+    environment:
+      API_BASE_URL: http://api:8000
+    ports:
+      - "8501:8501"
+    mem_limit: 512m
+    networks:
+      - healthcare_net
+    restart: unless-stopped
+
+  # ──────────────────────────────────────────────
+  # MONITORING
+  # ──────────────────────────────────────────────
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: healthcare_prometheus
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9090:9090"
+    mem_limit: 256m
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.retention.time=7d'
+      - '--storage.tsdb.path=/prometheus'
+    networks:
+      - healthcare_net
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: healthcare_grafana
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin123
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_SERVER_HTTP_PORT: 3000
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana:/etc/grafana/provisioning
+    mem_limit: 256m
+    networks:
+      - healthcare_net
+
+volumes:
+  postgres_data:
+  minio_data:
+  airflow_logs:
+  grafana_data:
+
+networks:
+  healthcare_net:
+    driver: bridge
